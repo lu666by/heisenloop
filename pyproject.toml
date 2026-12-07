@@ -1,0 +1,82 @@
+[build-system]
+requires = ["hatchling>=1.24"]
+build-backend = "hatchling.build"
+
+[project]
+name = "heisenloop"
+version = "0.1.0"
+description = "Deterministic simulation testing for Python asyncio: turn Heisenbugs into Bohrbugs."
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+requires-python = ">=3.11"
+authors = [{ name = "Boyu Lu" }]
+keywords = [
+    "asyncio",
+    "testing",
+    "deterministic-simulation",
+    "fault-injection",
+    "distributed-systems",
+    "linearizability",
+    "chaos-engineering",
+    "pytest",
+]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Framework :: AsyncIO",
+    "Framework :: Pytest",
+    "Intended Audience :: Developers",
+    "Operating System :: OS Independent",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3 :: Only",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
+    "Topic :: Software Development :: Testing",
+    "Topic :: System :: Distributed Computing",
+    "Typing :: Typed",
+]
+dependencies = []
+
+[project.optional-dependencies]
+dev = ["pytest>=8", "ruff>=0.6", "mypy>=1.10"]
+
+[project.urls]
+Homepage = "https://github.com/lu666by/heisenloop"
+Documentation = "https://github.com/lu666by/heisenloop/blob/main/docs/design.md"
+Issues = "https://github.com/lu666by/heisenloop/issues"
+
+[project.entry-points.pytest11]
+heisenloop = "heisenloop.pytest_plugin"
+
+[project.scripts]
+heisenloop = "heisenloop.__main__:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/heisenloop"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]
+addopts = "-ra"
+
+[tool.ruff]
+line-length = 100
+target-version = "py311"
+src = ["src", "tests", "examples", "benchmarks"]
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "B", "UP", "SIM", "RUF"]
+ignore = ["E501", "SIM105", "RUF012", "B904"]
+
+[tool.ruff.lint.isort]
+known-first-party = ["heisenloop", "examples"]
+
+[tool.mypy]
+python_version = "3.11"
+strict = false
+warn_unused_ignores = true
+warn_redundant_casts = true
+check_untyped_defs = true
+files = ["src/heisenloop"]
