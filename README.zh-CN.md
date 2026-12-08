@@ -8,6 +8,7 @@
 海森堡 bug（Heisenbug）变成玻尔 bug（Bohrbug）。
 
 [![CI](https://github.com/lu666by/heisenloop/actions/workflows/ci.yml/badge.svg)](https://github.com/lu666by/heisenloop/actions/workflows/ci.yml)
+[![PyPI](https://img.shields.io/pypi/v/heisenloop)](https://pypi.org/project/heisenloop/)
 ![Python 3.11–3.14](https://img.shields.io/badge/python-3.11%20%E2%80%93%203.14-3776ab)
 ![零依赖](https://img.shields.io/badge/dependencies-0-success)
 [![MIT](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
@@ -36,7 +37,7 @@ FoundationDB 的做法是：把整个系统放进确定性仿真器，注入故�
 ## 快速上手
 
 ```bash
-pip install git+https://github.com/lu666by/heisenloop
+pip install heisenloop
 ```
 
 ```python

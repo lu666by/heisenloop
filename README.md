@@ -8,6 +8,7 @@ Every run is a pure function of one integer. A race that shows up once in a mill
 production shows up on *the same seed, every time* here: Heisenbugs become Bohrbugs.
 
 [![CI](https://github.com/lu666by/heisenloop/actions/workflows/ci.yml/badge.svg)](https://github.com/lu666by/heisenloop/actions/workflows/ci.yml)
+[![PyPI](https://img.shields.io/pypi/v/heisenloop)](https://pypi.org/project/heisenloop/)
 ![Python 3.11–3.14](https://img.shields.io/badge/python-3.11%20%E2%80%93%203.14-3776ab)
 ![Zero dependencies](https://img.shields.io/badge/dependencies-0-success)
 [![MIT](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
@@ -40,7 +41,7 @@ exactly. TigerBeetle, Antithesis, madsim and turmoil carried the idea to other e
 ## Quick start
 
 ```bash
-pip install git+https://github.com/lu666by/heisenloop
+pip install heisenloop
 ```
 
 ```python
