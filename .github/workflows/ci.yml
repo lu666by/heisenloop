@@ -52,8 +52,27 @@ jobs:
       - uses: actions/setup-python@v6
         with:
           python-version: "3.13"
-      - run: python -m pip install -e .
+      - run: python -m pip install -e ".[dev]"
       - run: heisenloop explore examples.wal_kv:correct --seeds 2000 --quiet
       - run: heisenloop explore examples.lease_lock:fenced --seeds 2000 --quiet
+      - run: heisenloop explore examples.http_payments:reserved --seeds 2000 --quiet
       - name: Hunt the planted bugs
         run: python benchmarks/hunt.py >> "$GITHUB_STEP_SUMMARY"
+
+  web-stack:
+    # aiohttp[speedups] brings aiodns: the resolver that would leave the simulation.
+    name: aiohttp[speedups] + httpx (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.13"
+      - run: python -m pip install -e ".[dev]" "aiohttp[speedups]"
+      - run: python -c "import aiohttp, aiodns; print(aiohttp.__version__, aiohttp.resolver.DefaultResolver)"
+      - run: python -m pytest tests/test_real_libraries.py -v
+      - run: heisenloop determinism examples.http_payments:reserved --seed 7 --runs 5

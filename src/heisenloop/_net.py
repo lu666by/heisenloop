@@ -35,6 +35,7 @@ from collections.abc import Callable, Iterable
 from typing import TYPE_CHECKING, Any
 
 from ._context import CURRENT_INCARNATION
+from ._errors import NotSimulated
 
 if TYPE_CHECKING:
     from ._node import Incarnation, Node
@@ -47,6 +48,22 @@ _LOOPBACK_HOSTS = frozenset({"localhost", "127.0.0.1", "::1"})
 _ANY_HOSTS = frozenset({"", "0.0.0.0", "::"})
 
 
+def _host_str(host: Any) -> Any:
+    """Normalise a host name the way the OS resolver would see it.
+
+    anyio (and so httpx) passes IDNA-encoded ``bytes``; URLs carry IPv6
+    literals in brackets.
+    """
+    if isinstance(host, (bytes, bytearray)):
+        try:
+            return bytes(host).decode("idna")
+        except UnicodeError:
+            return bytes(host).decode("ascii", "backslashreplace")
+    if isinstance(host, str) and len(host) > 2 and host[0] == "[" and host[-1] == "]":
+        return host[1:-1]
+    return host
+
+
 def _names(nodes: Iterable[Any]) -> list[str]:
     return [n if isinstance(n, str) else n.name for n in nodes]
 
@@ -57,10 +74,17 @@ class _FakeSocket:
     family = socket.AF_INET
     proto = 0
 
-    def __init__(self, local: tuple[str, int], peer: tuple[str, int] | None, kind: int) -> None:
+    def __init__(
+        self,
+        local: tuple[str, int],
+        peer: tuple[str, int] | None,
+        kind: int,
+        endpoint: _Endpoint | None = None,
+    ) -> None:
         self._local = local
         self._peer = peer
         self.type = kind
+        self._ep = endpoint
 
     def getsockname(self) -> tuple[str, int]:
         return self._local
@@ -78,6 +102,17 @@ class _FakeSocket:
 
     def fileno(self) -> int:
         return -1
+
+    def _heisenloop_readable(self) -> bool:
+        """What ``select()`` would say: unread data, an EOF or a reset is waiting.
+
+        httpcore asks this of idle keep-alive connections; with no real file
+        descriptor it would otherwise assume every pooled connection is dead.
+        """
+        ep = self._ep
+        if ep is None:
+            return False
+        return ep.state != "established" or ep.eof_received or bool(ep.backlog)
 
     def __repr__(self) -> str:
         return f"<simulated socket laddr={self._local} raddr={self._peer}>"
@@ -253,8 +288,12 @@ class _Endpoint:
         if self.state != "connecting" or fut is None or fut.done():
             return
         self.state = "established"
+        if self.protocol_factory is None:
+            # loop.sock_connect(): the protocol arrives later, through
+            # create_connection(sock=...).  Inbound data waits in the backlog.
+            fut.set_result(None)
+            return
         try:
-            assert self.protocol_factory is not None
             self.protocol = self.protocol_factory()
             self.transport = SimTransport(self)
             self.protocol.connection_made(self.transport)
@@ -269,7 +308,7 @@ class _Endpoint:
     def _on_data(self, payload: bytes) -> None:
         if self.state != "established" or self.eof_received:
             return
-        if self.reading_paused:
+        if self.reading_paused or self.protocol is None:
             self.backlog.append(payload)
             return
         self.protocol.data_received(payload)
@@ -277,7 +316,7 @@ class _Endpoint:
     def _on_fin(self) -> None:
         if self.state != "established" or self.eof_received:
             return
-        if self.reading_paused:
+        if self.reading_paused or self.protocol is None:
             self.backlog.append(None)
             return
         self._handle_eof()
@@ -306,7 +345,12 @@ class _Endpoint:
             self._finish(ConnectionResetError(errno.ECONNRESET, "Connection reset by peer"))
 
     def _drain_backlog(self) -> None:
-        while self.backlog and not self.reading_paused and self.state == "established":
+        while (
+            self.backlog
+            and not self.reading_paused
+            and self.state == "established"
+            and self.protocol is not None
+        ):
             item = self.backlog.pop(0)
             if item is None:
                 self._handle_eof()
@@ -372,7 +416,7 @@ class _Endpoint:
                 conn=self.conn.id,
                 error=type(exc).__name__,
             )
-        if was_established and not self.lost_called:
+        if was_established and not self.lost_called and self.protocol is not None:
             self.lost_called = True
             self.net.loop.call_soon(self._call_connection_lost, exc, context=self.context)
 
@@ -404,7 +448,7 @@ class SimTransport(asyncio.Transport):
         if name == "sockname":
             return ep.local
         if name == "socket":
-            return _FakeSocket(ep.local, ep.remote, socket.SOCK_STREAM)
+            return _FakeSocket(ep.local, ep.remote, socket.SOCK_STREAM, ep)
         if name == "heisenloop.connection":
             return ep.conn.id
         return default
@@ -714,6 +758,10 @@ class Network:
         self._listeners: dict[tuple[str, int], _Listener] = {}
         self._udp: dict[tuple[str, int], _DatagramEndpoint] = {}
         self._endpoints: dict[tuple[int, str], _Endpoint] = {}
+        # Raw sockets "connected" with loop.sock_connect(), waiting to be
+        # adopted by create_connection(sock=...).  Keyed by id(); the socket
+        # is kept alive so the id cannot be reused meanwhile.
+        self._socket_conns: dict[int, tuple[Any, _Endpoint]] = {}
         self._conn_ids = itertools.count(1)
         self._segment_ids = itertools.count(1)
         self._ctx = contextvars.Context()
@@ -843,6 +891,7 @@ class Network:
         return inc if inc is not None else self.sim._driver_incarnation()
 
     def _resolve(self, host: Any, src: Node) -> Node:
+        host = _host_str(host)
         if host is None or host in _LOOPBACK_HOSTS or host in _ANY_HOSTS:
             return src
         node = self.sim._node_by_address(str(host))
@@ -866,6 +915,7 @@ class Network:
     def getaddrinfo(
         self, host: Any, port: Any, family: int, type: int, proto: int, flags: int
     ) -> list[tuple[Any, ...]]:
+        host = _host_str(host)
         src = self._caller_incarnation().node
         node = self._resolve(host, src)
         ip = "127.0.0.1" if host in _LOOPBACK_HOSTS else node.ip
@@ -888,13 +938,59 @@ class Network:
     async def connect(
         self, protocol_factory: Callable[[], Any], host: Any, port: Any, *, local_addr: Any = None
     ) -> tuple[SimTransport, Any]:
+        client, fut = self._start_connect(protocol_factory, host, port, local_addr)
+        return await self._await_connect(client, fut)  # type: ignore[no-any-return,unused-ignore]
+
+    async def connect_socket(self, sock: Any, address: Any) -> None:
+        """``loop.sock_connect()``: do the handshake now, attach a protocol later.
+
+        aiohttp (through aiohappyeyeballs) connects a raw socket and then hands
+        it to ``create_connection(sock=...)``.  The real socket is never
+        connected: it only names the simulated connection until it is adopted.
+        """
+        if getattr(sock, "type", None) != socket.SOCK_STREAM:
+            raise NotSimulated(
+                "loop.sock_connect() is simulated for TCP (SOCK_STREAM) sockets only"
+            )
+        if id(sock) in self._socket_conns:
+            raise OSError(errno.EISCONN, "Socket is already connected")
+        client, fut = self._start_connect(None, address[0], address[1], None)
+        await self._await_connect(client, fut)
+        self._socket_conns[id(sock)] = (sock, client)
+
+    def adopt_socket(
+        self, sock: Any, protocol_factory: Callable[[], Any]
+    ) -> tuple[SimTransport, Any]:
+        """``create_connection(sock=...)`` for a socket from :meth:`connect_socket`."""
+        entry = self._socket_conns.pop(id(sock), None)
+        if entry is None or entry[0] is not sock:
+            raise NotSimulated(
+                "create_connection(sock=...) only accepts a socket that was connected with "
+                "loop.sock_connect() inside the simulation; real sockets cannot take part"
+            )
+        ep = entry[1]
+        if ep.state != "established":
+            raise ConnectionResetError(errno.ECONNRESET, "Connection reset by peer")
+        ep.protocol = protocol_factory()
+        ep.transport = SimTransport(ep)
+        ep.protocol.connection_made(ep.transport)
+        if ep.backlog and not ep.reading_paused:
+            self.loop.call_soon(ep._drain_backlog, context=ep.context)
+        try:
+            sock.close()  # it was only ever a name for the simulated connection
+        except OSError:  # pragma: no cover - closing an unconnected socket
+            pass
+        return ep.transport, ep.protocol
+
+    def _start_connect(
+        self, protocol_factory: Callable[[], Any] | None, host: Any, port: Any, local_addr: Any
+    ) -> tuple[_Endpoint, asyncio.Future[Any]]:
         if port is None:
             raise ValueError("port is required")
         inc = self._caller_incarnation()
         src = inc.node
         dst = self._resolve(host, src)
         port = int(port)
-        loop = self.loop
         local_port = int(local_addr[1]) if local_addr and local_addr[1] else src._next_port()
         client = _Endpoint(
             self, "client", inc, contextvars.copy_context(), (src.ip, local_port), (dst.ip, port)
@@ -902,11 +998,14 @@ class Network:
         conn = _Connection(self, next(self._conn_ids), client, dst, port)
         client.conn = conn
         client.protocol_factory = protocol_factory
-        fut: asyncio.Future[Any] = loop.create_future()
+        fut: asyncio.Future[Any] = self.loop.create_future()
         client.connect_fut = fut
         self._register(client)
         self.sim.trace.record("net.connect", src.name, conn=conn.id, dst=dst.name, port=port)
         conn.c2s.send(_SYN)
+        return client, fut
+
+    async def _await_connect(self, client: _Endpoint, fut: asyncio.Future[Any]) -> Any:
         try:
             return await fut
         except BaseException:
@@ -915,7 +1014,14 @@ class Network:
                 # connection so the server side gets reset instead of leaking.
                 client.state = "closed"
                 self._unregister(client)
-                conn.c2s.send(_RST)
+                client.conn.c2s.send(_RST)
+            elif client.state == "established":
+                # Cancelled after the handshake completed: like asyncio, close
+                # the transport instead of leaking an orphaned connection.
+                if client.protocol is None:
+                    client.abort()
+                else:
+                    client.close()
             raise
 
     async def listen(
@@ -928,7 +1034,7 @@ class Network:
     ) -> SimServer:
         inc = self._caller_incarnation()
         node = inc.node
-        hosts = host if isinstance(host, (list, tuple)) else [host]
+        hosts = [_host_str(h) for h in (host if isinstance(host, (list, tuple)) else [host])]
         loopback_only = all(h in _LOOPBACK_HOSTS for h in hosts if h is not None) and any(
             h is not None for h in hosts
         )

@@ -314,6 +314,9 @@ class SimLoop(asyncio.AbstractEventLoop):
 
     # ------------------------------------------------------- the core
     def _run_once(self) -> None:
+        if self._pending_error is not None:
+            err, self._pending_error = self._pending_error, None
+            raise err
         ready = self._ready
         timers = self._timers
         if not ready:
@@ -414,10 +417,18 @@ class SimLoop(asyncio.AbstractEventLoop):
         self, callback: Callable[..., object], *args: Any, context: Any = None
     ) -> asyncio.Handle:
         if self._thread_id is not None and threading.get_ident() != self._thread_id:
-            raise NondeterminismError(
-                "call_soon_threadsafe() was called from another thread; real threads are "
-                "not deterministic and cannot take part in a simulation"
+            err = NondeterminismError(
+                f"call_soon_threadsafe({callback!r}) was called from thread "
+                f"{threading.current_thread().name!r}; real threads are not deterministic "
+                "and cannot take part in a simulation (typically a library doing real I/O "
+                "on a background thread, such as an aiodns resolver)"
             )
+            # The thread that called us usually swallows the exception, and the
+            # simulation would then just hang until some timeout fires.  Fail
+            # the run itself instead.
+            if self._pending_error is None:
+                self._pending_error = err
+            raise err
         return self.call_soon(callback, *args, context=context)
 
     def call_later(
@@ -641,8 +652,18 @@ class SimLoop(asyncio.AbstractEventLoop):
         if ssl:
             raise NotSimulated("TLS is not simulated: connect without ssl= inside a simulation")
         if sock is not None:
-            raise NotSimulated("create_connection(sock=...) is not supported in a simulation")
+            if host is not None or port is not None:
+                raise ValueError("host/port and sock can not be specified at the same time")
+            return self._network().adopt_socket(sock, protocol_factory)
         return await self._network().connect(protocol_factory, host, port, local_addr=local_addr)
+
+    async def sock_connect(self, sock: Any, address: Any) -> None:
+        """Simulated TCP handshake for a raw socket (aiohttp connects this way).
+
+        The socket itself is never connected; hand it to
+        ``create_connection(sock=...)`` to get a simulated transport.
+        """
+        await self._network().connect_socket(sock, address)
 
     async def create_server(
         self,
@@ -699,7 +720,6 @@ for _name, _reason in {
     "sock_recvfrom_into": "use asyncio streams or protocols instead of raw sockets",
     "sock_sendall": "use asyncio streams or protocols instead of raw sockets",
     "sock_sendto": "use asyncio streams or protocols instead of raw sockets",
-    "sock_connect": "use asyncio streams or protocols instead of raw sockets",
     "sock_accept": "use asyncio streams or protocols instead of raw sockets",
     "sock_sendfile": "there are no real files or sockets",
     "sendfile": "there are no real files or sockets",

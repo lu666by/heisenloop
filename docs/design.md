@@ -341,15 +341,62 @@ process crash, recovery replayed log records that were still only in the page ca
 them, and a power failure a moment later took them back. PostgreSQL's crash recovery begins by
 fsyncing the data directory for exactly this reason.
 
+## Running unmodified aiohttp and httpx
+
+A simulator that only runs code written for it is a toy, so the bar is: an ordinary aiohttp app
+and an ordinary httpx client, with no adapters. Getting there took five fixes, each found by
+running the real libraries rather than by reading their code:
+
+1. **Host names arrive as bytes.** anyio IDNA-encodes the host before calling
+   `loop.getaddrinfo`, so httpx asked for `b"api"`. Name lookup now normalises bytes and
+   bracketed IPv6 literals the way the OS resolver does.
+2. **aiohttp connects raw sockets.** Since 3.10 its connector calls aiohappyeyeballs, which
+   creates a real `socket.socket`, awaits `loop.sock_connect(sock, addr)` and then calls
+   `loop.create_connection(sock=sock)`. heisenloop simulates exactly that pattern: `sock_connect`
+   runs the simulated handshake (latency, partitions and refusals included) and parks the
+   established connection under the socket's identity, with inbound data queued; the later
+   `create_connection(sock=...)` adopts it, attaches the protocol and replays the queue. The real
+   socket is never connected and is closed at adoption: it is only a name. Other raw-socket I/O
+   (`sock_recv`, `sock_sendall`, ...) still raises `NotSimulated`.
+3. **aiodns escapes on a C thread.** With aiodns installed, aiohttp's default resolver sends
+   *real* DNS queries from a pycares worker thread and delivers the answer with
+   `call_soon_threadsafe`. The loop rejected that call, but only the worker thread saw the
+   exception and swallowed it, so the run simply hung until aiohttp's timeout fired: a
+   `CancelledError` with no hint of the cause. Two changes: a foreign thread calling into the loop
+   now fails the run itself with `NondeterminismError` naming the callback, and while a run is
+   active aiohttp's `DefaultResolver` is its `ThreadedResolver` (which asks `loop.getaddrinfo`)
+   and constructing an `aiodns.DNSResolver` raises `NotSimulated`.
+4. **httpcore judges idle connections with `select()`.** Before reusing a pooled keep-alive
+   connection it checks whether the server closed it, by polling the socket's file descriptor. A
+   simulated socket has none (`fileno()` is `-1`), which httpcore reads as "closed", so every
+   request opened a new connection and stale-connection races were impossible to reproduce. The
+   simulated socket now answers the same question from the connection's state (queued data, an
+   EOF or a reset), and httpcore's check is pointed at it during a run.
+5. **httpx imports its backend lazily.** The swap in (4) patches a module attribute, but
+   `httpcore._backends.anyio` is imported only when the first client is created, which is inside
+   the simulation. If httpx is loaded, the backend is imported before the run starts.
+6. **A failed import per lock.** The payments example ran at 30 ms per seed in one environment
+   and 350 ms in another. A profile showed 1,100 `stat()` calls per three seeds, all from
+   `importlib`: httpcore decides between asyncio and trio by attempting `import sniffio` each
+   time it creates a lock or an event, and where sniffio is not installed the import fails, is
+   not cached, and searches every `sys.path` entry again. Inside a simulation the answer is
+   always asyncio, so heisenloop gives it directly.
+
+The tests in `tests/test_real_libraries.py` pin each of these down: one connection for three
+requests, a second connection after the server's keep-alive timeout, a partition that times out
+after exactly one virtual second, a crash that resets an in-flight aiohttp request, and identical
+trace digests across runs of the payments example.
+
 ## Non-goals and limitations
 
-* **Threads and processes.** heisenloop simulates one asyncio event loop. Code that needs real
-  threads, subprocesses or signals is rejected with `NotSimulated`.
+* **Threads and processes.** heisenloop simulates one asyncio event loop. Code that needs
+  subprocesses or signals is rejected with `NotSimulated`, and a real thread that calls back into
+  the loop fails the run with `NondeterminismError`.
 * **C-level I/O.** Libraries that open sockets themselves (most database drivers written in C)
   bypass asyncio's transports and therefore the simulation. Test them through a fake at the
   protocol level, or run their pure-Python equivalents.
 * **Performance modelling.** Latency is random and configurable, but there is no bandwidth,
   congestion or CPU model. heisenloop finds wrong answers, not slow ones.
-* **Cross-version replay.** A seed reproduces a run on the same Python version. asyncio's
+* **Cross-version replay.** A seed reproduces a run on the same Python and library versions. asyncio's
   internals (for example the number of callbacks a stream read takes) differ between releases,
   so the same seed may explore a different interleaving elsewhere.

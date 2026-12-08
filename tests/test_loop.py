@@ -190,9 +190,10 @@ def test_run_in_executor_runs_inline() -> None:
 
 
 def test_real_threads_cannot_touch_the_loop() -> None:
-    async def main() -> list[BaseException]:
+    errors: list[BaseException] = []
+
+    async def main() -> None:
         loop = asyncio.get_running_loop()
-        errors: list[BaseException] = []
 
         def poke() -> None:
             try:
@@ -203,9 +204,16 @@ def test_real_threads_cannot_touch_the_loop() -> None:
         thread = threading.Thread(target=poke)
         thread.start()
         thread.join()
-        return errors
+        await asyncio.sleep(60)
 
-    assert len(heisenloop.run(main)) == 1
+    # The thread gets the error -- and so does the run, because a library's
+    # worker thread usually swallows it and the run would just hang until
+    # some timeout fired.
+    with pytest.raises(
+        NondeterminismError, match=r"call_soon_threadsafe\(<built-in function print>\)"
+    ):
+        heisenloop.run(main)
+    assert len(errors) == 1
 
 
 def test_unsupported_loop_features_fail_loudly() -> None:

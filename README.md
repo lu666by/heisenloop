@@ -126,23 +126,102 @@ None of the operations that could come next can take effect:
 …and `heisenloop replay mod:scenario --seed N --report out.html` gives you the full trace and
 the timeline above.
 
+## Your real web stack, unmodified
+
+aiohttp (servers and clients) and httpx run inside the simulation as they are: no mocks, no
+transport adapters. A node's name is its hostname, and every fault below applies to the
+connections they open:
+
+```python
+import asyncio
+
+import httpx
+from aiohttp import web
+
+import heisenloop
+
+
+async def api() -> None:  # an ordinary aiohttp app
+    async def hello(request: web.Request) -> web.Response:
+        return web.json_response({"hello": request.remote})
+
+    app = web.Application()
+    app.router.add_get("/hello", hello)
+    runner = web.AppRunner(app)
+    await runner.setup()
+    await web.TCPSite(runner, port=8080).start()
+    await asyncio.Event().wait()
+
+
+async def main(sim: heisenloop.Simulation) -> None:
+    sim.add_node("api", main=api)  # reachable as http://api:8080
+    await asyncio.sleep(0.1)
+    async with httpx.AsyncClient(timeout=1.0) as client:
+        print((await client.get("http://api:8080/hello")).json())
+        sim.network.partition(["driver"], ["api"])
+        try:
+            await client.get("http://api:8080/hello")
+        except httpx.ReadTimeout:
+            print(f"ReadTimeout at t={sim.now():.3f}")
+
+
+heisenloop.run(main)
+```
+
+```text
+{'hello': '10.0.255.254'}
+ReadTimeout at t=1.109
+```
+
+[`examples/http_payments.py`](examples/http_payments.py) is a payments API (aiohttp) that charges
+cards through a bank (another aiohttp app), called by a checkout client (httpx) that retries
+requests which time out. The nemesis gives the bank GC pauses. heisenloop finds the double charge
+on the first seed — not only in the naive version, but also in the one that replays stored
+responses by `Idempotency-Key`, because it stores the response *after* calling the bank:
+
+```text
+$ heisenloop replay examples.http_payments:check_then_act --seed 0 --trace 400 | grep -E "o0|pause|resume"
+AssertionError: order o0 was charged 2 times (at t=[2.8843, 2.9081]); the client got {'transfer': 4, 'order': 'o0'}
+[t=    1.264614 step=      98] bank       node.pause       duration=1.5970824376160646
+[t=    1.267566 step=     100] -          log              msg=attempt order=o0 attempt=1
+[t=    2.267566 step=     176] -          log              msg=retry order=o0 error=ReadTimeout
+[t=    2.467566 step=     207] -          log              msg=attempt order=o0 attempt=2
+[t=    2.861696 step=     301] bank       node.resume      deferred=8
+[t=    2.884273 step=     357] bank       log              msg=charged order=o0 amount=10
+[t=    2.908133 step=     442] bank       log              msg=charged order=o0 amount=10
+```
+
+The fix reserves the key before doing the work, so a duplicate waits for the original's outcome;
+it passes 2000 seeds in CI, at about 45 ms per seed on a laptop core.
+
+What it takes, so you know where the edges are: `loop.getaddrinfo` resolves node names
+(including the IDNA-encoded `bytes` that anyio passes); `loop.sock_connect` plus
+`create_connection(sock=...)` simulate the raw-socket connect aiohttp performs through
+aiohappyeyeballs; aiohttp's aiodns resolver, which sends real DNS queries from a C thread, is
+swapped for its `ThreadedResolver`; and httpcore's idle-connection check asks the simulated socket
+instead of calling `select()`, so keep-alive pooling behaves as in production. Import aiohttp and
+httpx before the simulation starts: the swaps apply to modules that are already loaded.
+
 ## It finds real bugs
 
-The [`examples/`](examples) directory holds two small systems with classic durability and
-locking mistakes. Each mode differs from the correct one in a single decision:
+The [`examples/`](examples) directory holds three small systems with classic durability, locking
+and retry mistakes. Each mode differs from the correct one in a single decision:
 
 | example | the mistake | first failing seed | time to find |
 |---|---|---:|---:|
-| [`wal_kv`](examples/wal_kv.py) `buggy_ack` | acknowledges a write before `fsync` | 0 | 0.04 s |
-| [`wal_kv`](examples/wal_kv.py) `buggy_dirty_reads` | serves a write before it is durable | 21 | 0.37 s |
-| [`wal_kv`](examples/wal_kv.py) `buggy_no_truncate` | recovery keeps a torn record | 1 | 0.04 s |
-| [`wal_kv`](examples/wal_kv.py) `buggy_unsynced_recovery` | recovery trusts the page cache | 280 | 5.2 s |
-| [`lease_lock`](examples/lease_lock.py) `unsafe` | lock lease, no fencing | 0 | 0.05 s |
-| [`lease_lock`](examples/lease_lock.py) `check_clock` | re-checks the lease clock before writing | 10 | 0.40 s |
-| [`lease_lock`](examples/lease_lock.py) `fenced_writes` | fencing tokens checked on writes only | 12 | 0.47 s |
+| [`wal_kv`](examples/wal_kv.py) `buggy_ack` | acknowledges a write before `fsync` | 0 | 0.15 s |
+| [`wal_kv`](examples/wal_kv.py) `buggy_dirty_reads` | serves a write before it is durable | 21 | 0.46 s |
+| [`wal_kv`](examples/wal_kv.py) `buggy_no_truncate` | recovery keeps a torn record | 1 | 0.05 s |
+| [`wal_kv`](examples/wal_kv.py) `buggy_unsynced_recovery` | recovery trusts the page cache | 280 | 11.1 s |
+| [`lease_lock`](examples/lease_lock.py) `unsafe` | lock lease, no fencing | 0 | 0.08 s |
+| [`lease_lock`](examples/lease_lock.py) `check_clock` | re-checks the lease clock before writing | 10 | 0.86 s |
+| [`lease_lock`](examples/lease_lock.py) `fenced_writes` | fencing tokens checked on writes only | 12 | 1.18 s |
+| [`http_payments`](examples/http_payments.py) `no_key` | retries a POST without an idempotency key | 0 | 0.21 s |
+| [`http_payments`](examples/http_payments.py) `check_then_act` | stores the idempotency key after the work | 0 | 0.04 s |
 
-The correct versions pass thousands of seeds (`wal_kv:correct` and `lease_lock:fenced`, 2000 each
-in CI). Numbers from [`benchmarks/hunt.py`](benchmarks/hunt.py), Python 3.12, one laptop core.
+The correct versions pass thousands of seeds (`wal_kv:correct`, `lease_lock:fenced` and
+`http_payments:reserved`, 2000 each in CI). Numbers from [`benchmarks/hunt.py`](benchmarks/hunt.py),
+Python 3.12, one laptop core.
 
 Two of those rows were not planned:
 
@@ -222,7 +301,8 @@ per core.
   where cancelling a task would run its `finally` blocks.
 * **The world is patched while it runs.** `time.time()`, `time.monotonic()`, `time.sleep()`,
   `os.urandom()` and the `random` module are virtual for the duration of a run (and restored
-  afterwards); the cyclic GC is paused so finalizers cannot fire at allocation-dependent moments.
+  afterwards); the cyclic GC is paused so finalizers cannot fire at allocation-dependent moments;
+  aiohttp's DNS resolver and httpcore's socket-readability check are pointed at the simulation.
 * **Everything is traced.** Network segments, crashes, fsyncs, faults and your `heisenloop.log()`
   calls form a trace with a running BLAKE2b digest — the fingerprint used to prove a replay is
   exact, and the data behind the HTML report.
@@ -235,8 +315,10 @@ The [design notes](docs/design.md) go deeper, including the bugs that heisenloop
 
 ## Limitations
 
-* Single-threaded asyncio code. Real threads, subprocesses, signals, TLS and raw sockets raise
-  `NotSimulated` instead of silently escaping the simulation; `run_in_executor` runs inline.
+* Single-threaded asyncio code. Subprocesses, signals, TLS and raw-socket I/O raise
+  `NotSimulated` instead of silently escaping the simulation, and a real thread that calls back
+  into the loop fails the run with `NondeterminismError`; `run_in_executor` runs inline. Raw
+  sockets are supported only for the connect-then-hand-over pattern aiohttp uses.
 * I/O must go through asyncio's transports (streams, protocols, datagram endpoints). Libraries
   that open their own sockets in C bypass the simulation.
 * TCP is modelled as a reliable byte stream with latency, loss, retransmission and resets — no
@@ -245,8 +327,9 @@ The [design notes](docs/design.md) go deeper, including the bugs that heisenloop
   the ideal shared clock.
 * Coroutines of crashed nodes never run again during the simulation; Python still runs their
   `finally` blocks when they are closed after the run ends.
-* A seed is reproducible on the same Python version. asyncio's internals differ between
-  releases, so the same seed may explore a different interleaving on 3.11 and on 3.13.
+* A seed is reproducible on the same Python and library versions. asyncio's (and aiohttp's)
+  internals differ between releases, so the same seed may explore a different interleaving on
+  3.11 and on 3.13.
 
 ## Prior art
 

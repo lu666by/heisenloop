@@ -120,21 +120,93 @@ None of the operations that could come next can take effect:
 
 再用 `heisenloop replay mod:scenario --seed N --report out.html`，就能拿到完整事件轨迹和上面那张时间线图。
 
+## 直接跑你真实的 Web 技术栈
+
+aiohttp（服务端和客户端）与 httpx 可以原样在仿真里运行：不用 mock，也不用换 transport。节点名就是主机名，
+下文列出的所有故障都会作用在它们打开的连接上：
+
+```python
+import asyncio
+
+import httpx
+from aiohttp import web
+
+import heisenloop
+
+
+async def api() -> None:  # 一个普通的 aiohttp 应用
+    async def hello(request: web.Request) -> web.Response:
+        return web.json_response({"hello": request.remote})
+
+    app = web.Application()
+    app.router.add_get("/hello", hello)
+    runner = web.AppRunner(app)
+    await runner.setup()
+    await web.TCPSite(runner, port=8080).start()
+    await asyncio.Event().wait()
+
+
+async def main(sim: heisenloop.Simulation) -> None:
+    sim.add_node("api", main=api)  # 通过 http://api:8080 访问
+    await asyncio.sleep(0.1)
+    async with httpx.AsyncClient(timeout=1.0) as client:
+        print((await client.get("http://api:8080/hello")).json())
+        sim.network.partition(["driver"], ["api"])
+        try:
+            await client.get("http://api:8080/hello")
+        except httpx.ReadTimeout:
+            print(f"ReadTimeout at t={sim.now():.3f}")
+
+
+heisenloop.run(main)
+```
+
+```text
+{'hello': '10.0.255.254'}
+ReadTimeout at t=1.109
+```
+
+[`examples/http_payments.py`](examples/http_payments.py) 是一个支付 API（aiohttp），通过银行服务（另一个 aiohttp
+应用）扣款；结账客户端（httpx）在请求超时后会重试。故障注入器让银行偶尔出现 GC 停顿。heisenloop 在第一个种子就找到了
+重复扣款：不只是最朴素的版本，连按 `Idempotency-Key` 回放已存响应的版本也会出错，因为它是在调用银行 *之后* 才保存响应：
+
+```text
+$ heisenloop replay examples.http_payments:check_then_act --seed 0 --trace 400 | grep -E "o0|pause|resume"
+AssertionError: order o0 was charged 2 times (at t=[2.8843, 2.9081]); the client got {'transfer': 4, 'order': 'o0'}
+[t=    1.264614 step=      98] bank       node.pause       duration=1.5970824376160646
+[t=    1.267566 step=     100] -          log              msg=attempt order=o0 attempt=1
+[t=    2.267566 step=     176] -          log              msg=retry order=o0 error=ReadTimeout
+[t=    2.467566 step=     207] -          log              msg=attempt order=o0 attempt=2
+[t=    2.861696 step=     301] bank       node.resume      deferred=8
+[t=    2.884273 step=     357] bank       log              msg=charged order=o0 amount=10
+[t=    2.908133 step=     442] bank       log              msg=charged order=o0 amount=10
+```
+
+修复方法是在干活之前先占住这个 key，重复请求就会等待原请求的结果；修复版在 CI 里跑 2000 个种子，笔记本单核上每个约 45 ms。
+
+它是怎么做到的（也说明边界在哪里）：`loop.getaddrinfo` 解析节点名（包括 anyio 传入的 IDNA 编码 `bytes`）；
+`loop.sock_connect` 加 `create_connection(sock=...)` 模拟了 aiohttp 通过 aiohappyeyeballs 做的裸 socket 连接；
+aiohttp 的 aiodns 解析器会在 C 线程里发真实 DNS 请求，仿真期间换成它自带的 `ThreadedResolver`；httpcore 检查空闲连接
+是否已被服务端关闭时，改为询问仿真 socket，而不是调用 `select()`，所以 keep-alive 连接池的行为和生产环境一致。
+请在仿真开始前导入 aiohttp 和 httpx：这些替换只作用于已经加载的模块。
+
 ## 它真的能找到 bug
 
-[`examples/`](examples) 里有两个小系统，各自埋着经典的持久化错误和分布式锁错误。每种模式和正确版本只差一个决定：
+[`examples/`](examples) 里有三个小系统，分别埋着经典的持久化、分布式锁和重试错误。每种模式和正确版本只差一个决定：
 
 | 示例 | 错误 | 首个失败种子 | 发现用时 |
 |---|---|---:|---:|
-| [`wal_kv`](examples/wal_kv.py) `buggy_ack` | 写入还没 `fsync` 就回复成功 | 0 | 0.04 s |
-| [`wal_kv`](examples/wal_kv.py) `buggy_dirty_reads` | 写入还没持久化就对外可读 | 21 | 0.37 s |
-| [`wal_kv`](examples/wal_kv.py) `buggy_no_truncate` | 恢复时保留了撕裂的日志记录 | 1 | 0.04 s |
-| [`wal_kv`](examples/wal_kv.py) `buggy_unsynced_recovery` | 恢复时信任了页缓存 | 280 | 5.2 s |
-| [`lease_lock`](examples/lease_lock.py) `unsafe` | 只用租约锁，没有 fencing | 0 | 0.05 s |
-| [`lease_lock`](examples/lease_lock.py) `check_clock` | 写之前再看一眼时钟确认租约 | 10 | 0.40 s |
-| [`lease_lock`](examples/lease_lock.py) `fenced_writes` | fencing token 只校验写、不校验读 | 12 | 0.47 s |
+| [`wal_kv`](examples/wal_kv.py) `buggy_ack` | 写入还没 `fsync` 就回复成功 | 0 | 0.15 s |
+| [`wal_kv`](examples/wal_kv.py) `buggy_dirty_reads` | 写入还没持久化就对外可读 | 21 | 0.46 s |
+| [`wal_kv`](examples/wal_kv.py) `buggy_no_truncate` | 恢复时保留了撕裂的日志记录 | 1 | 0.05 s |
+| [`wal_kv`](examples/wal_kv.py) `buggy_unsynced_recovery` | 恢复时信任了页缓存 | 280 | 11.1 s |
+| [`lease_lock`](examples/lease_lock.py) `unsafe` | 只用租约锁，没有 fencing | 0 | 0.08 s |
+| [`lease_lock`](examples/lease_lock.py) `check_clock` | 写之前再看一眼时钟确认租约 | 10 | 0.86 s |
+| [`lease_lock`](examples/lease_lock.py) `fenced_writes` | fencing token 只校验写、不校验读 | 12 | 1.18 s |
+| [`http_payments`](examples/http_payments.py) `no_key` | 重试 POST 却没有幂等键 | 0 | 0.21 s |
+| [`http_payments`](examples/http_payments.py) `check_then_act` | 幂等键在干完活之后才记录 | 0 | 0.04 s |
 
-正确版本能通过成千上万个种子（CI 里 `wal_kv:correct` 和 `lease_lock:fenced` 各跑 2000 个）。
+正确版本能通过成千上万个种子（CI 里 `wal_kv:correct`、`lease_lock:fenced` 和 `http_payments:reserved` 各跑 2000 个）。
 数据来自 [`benchmarks/hunt.py`](benchmarks/hunt.py)，Python 3.12，笔记本单核。
 
 其中两行不是事先计划好的：
@@ -204,7 +276,8 @@ TCP round trips     13,635 round trips/s   (131,301 callbacks/s)
   崩溃节点就是把化身标记为死亡，事件循环会静默丢弃它的回调。这是在 Python 里实现 `kill -9` 语义的唯一办法，
   因为取消任务会执行它的 `finally` 块。
 * **运行期间替换全局状态。** `time.time()`、`time.monotonic()`、`time.sleep()`、`os.urandom()` 和 `random`
-  模块在运行期间是虚拟的（结束后恢复）；循环垃圾回收被暂停，避免析构函数在取决于内存分配的时刻触发。
+  模块在运行期间是虚拟的（结束后恢复）；循环垃圾回收被暂停，避免析构函数在取决于内存分配的时刻触发；aiohttp 的 DNS
+  解析器和 httpcore 的 socket 可读性检查都被指向仿真。
 * **一切皆有轨迹。** 网络报文、崩溃、fsync、故障以及你的 `heisenloop.log()` 调用构成一条事件轨迹，并维护一个
   滚动 BLAKE2b 摘要。它既是证明重放完全一致的指纹，也是 HTML 报告的数据来源。
 * **线性一致性检查** 采用 Wing & Gong 的搜索加 Lowe 的记忆化（与 Porcupine 相同），独立的 key 分开检查
@@ -214,13 +287,14 @@ TCP round trips     13,635 round trips/s   (131,301 callbacks/s)
 
 ## 局限
 
-* 只支持单线程 asyncio 代码。真实线程、子进程、信号、TLS 和裸 socket 会抛出 `NotSimulated`，而不是悄悄逃出仿真；
-  `run_in_executor` 会内联执行。
+* 只支持单线程 asyncio 代码。子进程、信号、TLS 和裸 socket 读写会抛出 `NotSimulated`，而不是悄悄逃出仿真；真实线程
+  回调事件循环会让这次运行以 `NondeterminismError` 失败；`run_in_executor` 会内联执行。裸 socket 只支持 aiohttp
+  用的“先连接、再交给 transport”这一种模式。
 * I/O 必须走 asyncio 的 transport（streams、protocols、datagram endpoints）。在 C 里自己开 socket 的库会绕过仿真。
 * TCP 被建模为带延迟、丢包、重传和 RST 的可靠字节流，没有拥塞控制和流控窗口。
 * 时钟偏差只影响代码从时钟函数 *读到* 的值；定时器（`asyncio.sleep`）跑在理想的共享时钟上。
 * 已崩溃节点的协程在仿真期间不会再运行；但仿真结束后关闭它们时，Python 仍会执行它们的 `finally` 块。
-* 种子在同一个 Python 版本上可复现。不同版本的 asyncio 内部实现不同，同一个种子在 3.11 和 3.13 上可能走不同的交错。
+* 种子在相同的 Python 和依赖库版本上可复现。不同版本的 asyncio（以及 aiohttp）内部实现不同，同一个种子在 3.11 和 3.13 上可能走不同的交错。
 
 ## 致谢与参考
 

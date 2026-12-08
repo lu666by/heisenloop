@@ -13,7 +13,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 import heisenloop
-from examples import lease_lock, wal_kv
+from examples import http_payments, lease_lock, wal_kv
 
 BUGS = [
     (wal_kv.buggy_ack, "acknowledges a write before fsync"),
@@ -23,8 +23,10 @@ BUGS = [
     (lease_lock.unsafe, "lock lease without fencing"),
     (lease_lock.check_clock, "re-checks the clock before writing"),
     (lease_lock.fenced_writes, "fencing tokens on writes only"),
+    (http_payments.no_key, "retries a POST without an idempotency key"),
+    (http_payments.check_then_act, "records the idempotency key after the work"),
 ]
-FIXED = [wal_kv.correct, lease_lock.fenced]
+FIXED = [wal_kv.correct, lease_lock.fenced, http_payments.reserved]
 
 
 def main() -> None:

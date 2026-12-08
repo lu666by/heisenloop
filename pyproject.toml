@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "heisenloop"
-version = "0.1.0"
+version = "0.2.0"
 description = "Deterministic simulation testing for Python asyncio: turn Heisenbugs into Bohrbugs."
 readme = "README.md"
 license = "MIT"
@@ -20,6 +20,8 @@ keywords = [
     "linearizability",
     "chaos-engineering",
     "pytest",
+    "aiohttp",
+    "httpx",
 ]
 classifiers = [
     "Development Status :: 4 - Beta",
@@ -40,7 +42,7 @@ classifiers = [
 dependencies = []
 
 [project.optional-dependencies]
-dev = ["pytest>=8", "ruff>=0.6", "mypy>=1.10"]
+dev = ["pytest>=8", "ruff>=0.6", "mypy>=1.10", "aiohttp>=3.10", "httpx>=0.27"]
 
 [project.urls]
 Homepage = "https://github.com/lu666by/heisenloop"
